@@ -9,6 +9,8 @@ import { proxyStream } from "../proxy/stream.js";
 import { renderPage } from "../web/page.js";
 import { handleLivePlaylist, handleResolveOne } from "./resolve.js";
 import { handleMatchoraLive, handleMatchoraSegment } from "./matchora.js";
+import { handleTvnowLive, handleTvnowSegment } from "./tvnow.js";
+import { handleCdnliveLive, handleCdnliveSegment } from "./cdnlive.js";
 import { fetchChannelList, generateM3u8Playlist } from "../channels/index.js";
 import { fetchEventsFeed } from "../events/index.js";
 
@@ -150,6 +152,34 @@ createServer(async (req, res) => {
     }
     if (url.pathname === "/seg" || url.pathname === "/seg.ts") {
       await handleMatchoraSegment(res, url.searchParams.get("u"));
+      return;
+    }
+    // tvnow247 live channels (tokenized playlist via chat.cfbu247.sbs).
+    // Playlist URL for an IPTV app: /tvnow/<channel_id>.m3u8
+    // e.g. /tvnow/38.m3u8 (Sky Sports Main Event UK), /tvnow/343.m3u8 (USA Network).
+    const tvnowLive = url.pathname.match(/^\/tvnow\/(\d+)\.m3u8$/);
+    if (tvnowLive) {
+      await handleTvnowLive(res, tvnowLive[1]);
+      return;
+    }
+    if (url.pathname === "/tvnow-seg") {
+      await handleTvnowSegment(res, url.searchParams.get("u"));
+      return;
+    }
+    // cdnlivetv live channels, keyed by channel NAME (mirror entries have
+    // names only, no numeric IDs). Playlist URL for an IPTV app:
+    // /cdnlive?name=TLC%20UHD%20US
+    if (url.pathname === "/cdnlive") {
+      const name = url.searchParams.get("name");
+      if (!name) {
+        send(res, 400, "name required", "text/plain");
+        return;
+      }
+      await handleCdnliveLive(res, name);
+      return;
+    }
+    if (url.pathname === "/cdnlive-seg") {
+      await handleCdnliveSegment(res, url.searchParams.get("u"));
       return;
     }
     const streamMatch = url.pathname.match(/^\/api\/stream\/(\d+)\.m3u8$/);
