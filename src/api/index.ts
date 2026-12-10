@@ -8,6 +8,7 @@ import { DEFAULT_SERVER, PLAYER_IDS, type ServerKind } from "../servers/kinds.js
 import { proxyStream } from "../proxy/stream.js";
 import { renderPage } from "../web/page.js";
 import { handleLivePlaylist, handleResolveOne } from "./resolve.js";
+import { handleMatchoraLive, handleMatchoraSegment } from "./matchora.js";
 import { fetchChannelList, generateM3u8Playlist } from "../channels/index.js";
 import { fetchEventsFeed } from "../events/index.js";
 
@@ -137,6 +138,18 @@ createServer(async (req, res) => {
           "Cache-Control": "public, max-age=300",
         },
       );
+      return;
+    }
+    // Matchora live channels (PNG-wrapped HLS, unwrapped on the fly).
+    // Playlist URL for an IPTV app: /live/<channel_id>.m3u8
+    // e.g. /live/692391.m3u8 (Sky Sport Uno).
+    const matchoraLive = url.pathname.match(/^\/live\/(\d+)\.m3u8$/);
+    if (matchoraLive) {
+      await handleMatchoraLive(res, matchoraLive[1]);
+      return;
+    }
+    if (url.pathname === "/seg" || url.pathname === "/seg.ts") {
+      await handleMatchoraSegment(res, url.searchParams.get("u"));
       return;
     }
     const streamMatch = url.pathname.match(/^\/api\/stream\/(\d+)\.m3u8$/);
