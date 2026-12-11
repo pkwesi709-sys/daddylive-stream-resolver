@@ -28,6 +28,11 @@
  *   segment URL; when a segment fetch fails, the handler re-resolves
  *   the channel fresh and fetches the same segment (matched by its
  *   stable upstream `u` URL) under the new token instead of giving up.
+ * - The first fetch fails FAST (2 tries): the live window is only ~28s
+ *   (7 x 4s segments), so burning ~16s on 5 slow retries would let the
+ *   segment age out of the window before the fallback can match it.
+ *   The fallback's own fetch keeps the full 5 retries, since it uses
+ *   a fresh token and is worth retrying.
  */
 import type { ServerResponse } from "node:http";
 
@@ -138,7 +143,10 @@ export async function handleTvnowSegment(
       return;
     }
     try {
-      const ts = await fetchBuf(segUrl, undefined, 60000);
+      // Fail fast: 2 tries only. A dead token fails on every retry, and
+      // the ~16s of 5 slow retries would let the segment age out of the
+      // 28s live window before the fallback below can match it.
+      const ts = await fetchBuf(segUrl, undefined, 15000, 2);
       if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
       sendBuf(res, 200, ts, "video/mp2t");
       return;
