@@ -44,6 +44,19 @@
  *   retry chains let segments age out of the live window.
  * - Segments are cached briefly and fetched single-flight, so a
  *   player retrying a segment does not re-download it.
+ *
+ * Segment prefetch (2026-12-11, fight-night stutter):
+ * - Under load a single segment download can take longer than the
+ *   segment's play time (measured: 3.84s segments taking 4.5-6.3s),
+ *   so a player fetching strictly one-after-another drains its
+ *   buffer every segment. On each manifest refresh the newest few
+ *   segments are therefore prefetched into the segment cache in
+ *   parallel, ahead of the player's requests: the player sits a few
+ *   segments behind the live edge, so each segment gets a head
+ *   start, and parallel connections lift aggregate throughput above
+ *   realtime when the upstream throttles per connection. Prefetch is
+ *   fire-and-forget with a single try; a failed prefetch leaves the
+ *   player's own fetch (and its recovery path) untouched.
  */
 import type { ServerResponse } from "node:http";
 
@@ -55,6 +68,8 @@ const REFRESH_AFTER = 4; // seconds
 // refreshing (its segments have all aged out); wait for the refresh.
 const SERVE_STALE_MAX = 90; // seconds
 const SEG_CACHE_MAX = 16;
+// Newest segments prefetched into the cache on each manifest refresh.
+const PREFETCH_SEGMENTS = 3;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -113,6 +128,7 @@ function refreshManifest(channel: string): Promise<string> {
       // Timestamp at completion, not at fetch start: under load the
       // fetch itself takes seconds and must not eat the cache life.
       manifestCache.set(channel, { at: Date.now() / 1000, text });
+      prefetchSegments(text);
       return text;
     })();
     manifestInflight.set(channel, p);
@@ -200,7 +216,13 @@ async function fetchSegment(segUrl: string, tries = 2): Promise<Buffer> {
     p = (async () => {
       const ts = await fetchBuf(segUrl, undefined, 20000, tries);
       if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
-      if (segCache.size >= SEG_CACHE_MAX) segCache.clear();
+      // Evict oldest first (Map keeps insertion order); clearing the
+      // whole cache would throw away just-prefetched segments.
+      while (segCache.size >= SEG_CACHE_MAX) {
+        const oldest = segCache.keys().next().value;
+        if (oldest === undefined) break;
+        segCache.delete(oldest);
+      }
       segCache.set(key, ts);
       return ts;
     })();
@@ -211,6 +233,23 @@ async function fetchSegment(segUrl: string, tries = 2): Promise<Buffer> {
     );
   }
   return p;
+}
+
+/** Fire-and-forget prefetch of the newest segments in a fresh manifest
+ *  into the segment cache, in parallel. Already-cached or in-flight
+ *  segments are skipped by fetchSegment's single-flight cache, so a
+ *  refresh that only adds one new segment starts one new download.
+ *  One try only: if a prefetch fails, the player's own request still
+ *  fetches (and recovers) as before. */
+function prefetchSegments(manifestText: string): void {
+  const segs: string[] = [];
+  for (const raw of manifestText.split("\n")) {
+    const line = raw.trim();
+    if (line && !line.startsWith("#")) segs.push(line);
+  }
+  for (const segUrl of segs.slice(-PREFETCH_SEGMENTS)) {
+    fetchSegment(segUrl, 1).catch(() => {});
+  }
 }
 
 /** GET /tvnow-seg?u=<full chunk segment url>&ch=<channelId> — one MPEG-TS segment (follows 302 to cdn).
