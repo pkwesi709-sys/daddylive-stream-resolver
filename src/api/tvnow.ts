@@ -18,8 +18,8 @@
  *   https://chunk.tvnow247.today/api/proxy/seg?token=..&u=<upstream .ts>.
  *   Fetching a segment 302-redirects to cdn.tvnow247.today and returns
  *   real MPEG-TS video.
- * - Tokenized URLs expire, so the playlist is re-resolved live
- *   (cached ~30s per channel), never baked into a file.
+ * - Tokenized URLs expire, so the playlist is re-resolved live,
+ *   never baked into a file.
  * - Segment URLs MUST end in .ts (players whitelist segment extensions),
  *   so the playlist rewrites each segment to /tvnow-seg?u=<full seg url>.
  * - Tokens expire in under 4 minutes, so a player holding segment URLs
@@ -28,62 +28,122 @@
  *   segment URL; when a segment fetch fails, the handler re-resolves
  *   the channel fresh and fetches the same segment (matched by its
  *   stable upstream `u` URL) under the new token instead of giving up.
- * - The first fetch fails FAST (2 tries): the live window is only ~28s
- *   (7 x 4s segments), so burning ~16s on 5 slow retries would let the
- *   segment age out of the window before the fallback can match it.
- *   The fallback's own fetch keeps the full 5 retries, since it uses
- *   a fresh token and is worth retrying.
+ *   If the segment has aged out of the ~28s live window entirely, it
+ *   serves the newest segment from the fresh manifest instead of a
+ *   503 — a jump to the live edge beats a "source error".
+ *
+ * Slow-upstream hardening (2026-12-11, fight-night diagnosis):
+ * - The upstream resolve + playlist fetch can take 9-16s under load.
+ *   Manifests are therefore served stale-while-revalidate: a cached
+ *   manifest is returned instantly while a single background refresh
+ *   runs, so the player never waits on the slow upstream after the
+ *   first load. Refreshes are single-flight per channel (concurrent
+ *   player polls share one upstream call instead of stampeding it).
+ * - Retries are fast and flat (no exponential backoff, no retrying
+ *   4xx): a dead token fails identically on every retry, and long
+ *   retry chains let segments age out of the live window.
+ * - Segments are cached briefly and fetched single-flight, so a
+ *   player retrying a segment does not re-download it.
  */
 import type { ServerResponse } from "node:http";
 
-const MANIFEST_TTL = 30; // seconds to cache a resolved playlist
+// Serve the cached manifest instantly; start a background refresh once
+// it is this old. The player polls every few seconds, so the cache
+// stays near-live without ever blocking on the upstream.
+const REFRESH_AFTER = 4; // seconds
+// Beyond this age a cached manifest is too stale to serve even while
+// refreshing (its segments have all aged out); wait for the refresh.
+const SERVE_STALE_MAX = 90; // seconds
+const SEG_CACHE_MAX = 16;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-/** GET url -> Buffer. Retries on transient failures. */
-async function fetchBuf(url: string, referer: string | undefined, timeoutMs = 30000, tries = 5): Promise<Buffer> {
+/** GET url -> Buffer. Fast flat retries; 4xx is final (dead token /
+ *  gone segment fails the same way every time). The timeout covers
+ *  the body read, not just the headers. */
+async function fetchBuf(url: string, referer: string | undefined, timeoutMs = 15000, tries = 3): Promise<Buffer> {
   let lastErr: unknown;
   for (let i = 0; i < tries; i++) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(url, {
         headers: { "User-Agent": UA, ...(referer ? { Referer: referer } : {}) },
         signal: ctrl.signal,
       });
-      clearTimeout(t);
-      if (res.status >= 400) throw new Error(`HTTP ${res.status} for ${url.slice(0, 120)}`);
+      if (res.status >= 400) {
+        const err = new Error(`HTTP ${res.status} for ${url.slice(0, 120)}`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
       return Buffer.from(await res.arrayBuffer());
     } catch (e) {
       lastErr = e;
-      await new Promise((r) => setTimeout(r, 500 * 2 ** i));
+      const status = (e as { status?: number })?.status;
+      if (status !== undefined && status < 500) break; // 4xx: retrying cannot help
+      if (i < tries - 1) await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      clearTimeout(t);
     }
   }
   throw new Error(`fetch failed after ${tries} tries: ${url.slice(0, 120)}: ${lastErr}`);
 }
 
-// --- manifest cache ---
+// --- manifest cache (stale-while-revalidate, single-flight) ---
 const manifestCache = new Map<string, { at: number; text: string }>();
+const manifestInflight = new Map<string, Promise<string>>();
+
+function refreshManifest(channel: string): Promise<string> {
+  let p = manifestInflight.get(channel);
+  if (!p) {
+    p = (async () => {
+      const resolveUrl = `https://chat.cfbu247.sbs/api/resolve-dlstream/${channel}`;
+      const d = JSON.parse((await fetchBuf(resolveUrl, undefined, 15000, 2)).toString("utf-8")) as {
+        channelId?: number;
+        m3u8?: string;
+        proxyPlaylistUrl?: string;
+        error?: string;
+      };
+      const playlistUrl = d.m3u8 || d.proxyPlaylistUrl;
+      if (!playlistUrl) throw new Error(`channel not resolvable: ${d.error || "no playlist URL"}`);
+      const text = (await fetchBuf(playlistUrl, undefined, 15000, 2)).toString("utf-8");
+      if (!text.includes("#EXTM3U")) throw new Error("upstream manifest did not parse");
+      // Timestamp at completion, not at fetch start: under load the
+      // fetch itself takes seconds and must not eat the cache life.
+      manifestCache.set(channel, { at: Date.now() / 1000, text });
+      return text;
+    })();
+    manifestInflight.set(channel, p);
+    p.then(
+      () => manifestInflight.delete(channel),
+      () => manifestInflight.delete(channel),
+    );
+  }
+  return p;
+}
 
 async function getManifest(channel: string, force = false): Promise<string> {
-  const now = Date.now() / 1000;
   const ent = manifestCache.get(channel);
-  if (!force && ent && now - ent.at < MANIFEST_TTL) return ent.text;
-  const resolveUrl = `https://chat.cfbu247.sbs/api/resolve-dlstream/${channel}`;
-  const d = JSON.parse((await fetchBuf(resolveUrl, undefined)).toString("utf-8")) as {
-    channelId?: number;
-    m3u8?: string;
-    proxyPlaylistUrl?: string;
-    error?: string;
-  };
-  const playlistUrl = d.m3u8 || d.proxyPlaylistUrl;
-  if (!playlistUrl) throw new Error(`channel not resolvable: ${d.error || "no playlist URL"}`);
-  const text = (await fetchBuf(playlistUrl, undefined)).toString("utf-8");
-  if (!text.includes("#EXTM3U")) throw new Error("upstream manifest did not parse");
-  manifestCache.set(channel, { at: now, text });
-  return text;
+  if (ent && !force) {
+    const age = Date.now() / 1000 - ent.at;
+    if (age < SERVE_STALE_MAX) {
+      if (age > REFRESH_AFTER) {
+        // Background refresh; failures keep the stale copy serving.
+        refreshManifest(channel).catch(() => {});
+      }
+      return ent.text;
+    }
+  }
+  try {
+    return await refreshManifest(channel);
+  } catch (e) {
+    // Upstream down: a stale manifest (whose segments can still be
+    // recovered by channel id) beats a hard 503.
+    if (ent) return ent.text;
+    throw e;
+  }
 }
 
 function rewriteManifest(text: string, channel: string): string {
@@ -127,11 +187,37 @@ function segMatchKey(segUrl: string): string | null {
   }
 }
 
+// --- segment cache (brief, single-flight) ---
+const segCache = new Map<string, Buffer>();
+const segInflight = new Map<string, Promise<Buffer>>();
+
+async function fetchSegment(segUrl: string, tries = 2): Promise<Buffer> {
+  const key = segMatchKey(segUrl) ?? segUrl;
+  const hit = segCache.get(key);
+  if (hit) return hit;
+  let p = segInflight.get(key);
+  if (!p) {
+    p = (async () => {
+      const ts = await fetchBuf(segUrl, undefined, 20000, tries);
+      if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
+      if (segCache.size >= SEG_CACHE_MAX) segCache.clear();
+      segCache.set(key, ts);
+      return ts;
+    })();
+    segInflight.set(key, p);
+    p.then(
+      () => segInflight.delete(key),
+      () => segInflight.delete(key),
+    );
+  }
+  return p;
+}
+
 /** GET /tvnow-seg?u=<full chunk segment url>&ch=<channelId> — one MPEG-TS segment (follows 302 to cdn).
  *  If the tokenized URL has expired, re-resolve the channel fresh and fetch
  *  the same segment (matched by its stable upstream `u` URL) under the new
- *  token instead of failing. Without a channel id, or if the segment aged
- *  out of the live window, it 503s as before. */
+ *  token. If it aged out of the live window, serve the newest segment
+ *  instead of failing. Without a channel id it 503s as before. */
 export async function handleTvnowSegment(
   res: ServerResponse,
   segUrl: string | null,
@@ -144,31 +230,30 @@ export async function handleTvnowSegment(
     }
     try {
       // Fail fast: 2 tries only. A dead token fails on every retry, and
-      // the ~16s of 5 slow retries would let the segment age out of the
-      // 28s live window before the fallback below can match it.
-      const ts = await fetchBuf(segUrl, undefined, 15000, 2);
-      if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
+      // slow retries would let the segment age out of the 28s live
+      // window before the fallback below can match it.
+      const ts = await fetchSegment(segUrl, 2);
       sendBuf(res, 200, ts, "video/mp2t");
       return;
     } catch (firstErr) {
-      // Token probably expired: re-resolve for a fresh token and retry the
-      // same segment (matched by its stable upstream `u` URL).
       if (!channel) throw firstErr;
       const key = segMatchKey(segUrl);
       if (!key) throw firstErr;
       const freshText = await getManifest(channel, true);
       let freshUrl: string | null = null;
+      let newestUrl: string | null = null;
       for (const raw of freshText.split("\n")) {
         const line = raw.trim();
         if (!line || line.startsWith("#")) continue;
-        if (segMatchKey(line) === key) {
-          freshUrl = line;
-          break;
-        }
+        newestUrl = line;
+        if (segMatchKey(line) === key) freshUrl = line;
       }
-      if (!freshUrl) throw firstErr;
-      const ts = await fetchBuf(freshUrl, undefined, 60000);
-      if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
+      // Same segment under a fresh token if it is still in the window;
+      // otherwise the newest segment, so playback jumps to the live
+      // edge instead of dying with a source error.
+      const target = freshUrl ?? newestUrl;
+      if (!target) throw firstErr;
+      const ts = await fetchSegment(target, 3);
       sendBuf(res, 200, ts, "video/mp2t");
       return;
     }

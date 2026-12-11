@@ -151,7 +151,7 @@ createServer(async (req, res) => {
       return;
     }
     if (url.pathname === "/seg" || url.pathname === "/seg.ts") {
-      await handleMatchoraSegment(res, url.searchParams.get("u"));
+      await handleMatchoraSegment(res, url.searchParams.get("u"), url.searchParams.get("ch"));
       return;
     }
     // tvnow247 live channels (tokenized playlist via chat.cfbu247.sbs).
@@ -179,7 +179,7 @@ createServer(async (req, res) => {
       return;
     }
     if (url.pathname === "/cdnlive-seg") {
-      await handleCdnliveSegment(res, url.searchParams.get("u"));
+      await handleCdnliveSegment(res, url.searchParams.get("u"), url.searchParams.get("ch"));
       return;
     }
     const streamMatch = url.pathname.match(/^\/api\/stream\/(\d+)\.m3u8$/);
