@@ -63,10 +63,16 @@ import type { ServerResponse } from "node:http";
 // Serve the cached manifest instantly; start a background refresh once
 // it is this old. The player polls every few seconds, so the cache
 // stays near-live without ever blocking on the upstream.
-const REFRESH_AFTER = 4; // seconds
+const REFRESH_AFTER = 3; // seconds
 // Beyond this age a cached manifest is too stale to serve even while
 // refreshing (its segments have all aged out); wait for the refresh.
-const SERVE_STALE_MAX = 90; // seconds
+// Kept tight (King, 2026-12-11: live, not delayed) so the player
+// never sits far behind the live edge.
+const SERVE_STALE_MAX = 12; // seconds
+// Segments kept in the served manifest, newest only. Trimming the
+// ~27s window to the last 3 segments puts the player at the live
+// edge instead of buffering half a minute behind it.
+const MANIFEST_SEGMENTS = 3;
 const SEG_CACHE_MAX = 16;
 // Newest segments prefetched into the cache on each manifest refresh.
 const PREFETCH_SEGMENTS = 3;
@@ -163,15 +169,34 @@ async function getManifest(channel: string, force = false): Promise<string> {
 }
 
 function rewriteManifest(text: string, channel: string): string {
-  const out: string[] = [];
+  const header: string[] = [];
+  const entries: { extinf: string | null; url: string }[] = [];
+  let mediaSeq: number | null = null;
+  let pendingExtinf: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
-    if (line.startsWith("#")) {
-      out.push(line);
+    if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+      mediaSeq = parseInt(line.slice("#EXT-X-MEDIA-SEQUENCE:".length), 10);
+    } else if (line.startsWith("#EXTINF")) {
+      pendingExtinf = line;
+    } else if (line.startsWith("#")) {
+      header.push(line);
     } else {
-      out.push("/tvnow-seg?u=" + encodeURIComponent(line) + "&ch=" + encodeURIComponent(channel));
+      entries.push({ extinf: pendingExtinf, url: line });
+      pendingExtinf = null;
     }
+  }
+  // Live edge only: serve the newest segments, not the whole window.
+  const kept = entries.slice(-MANIFEST_SEGMENTS);
+  const dropped = entries.length - kept.length;
+  const out: string[] = [...header];
+  if (mediaSeq !== null && !Number.isNaN(mediaSeq)) {
+    out.push(`#EXT-X-MEDIA-SEQUENCE:${mediaSeq + dropped}`);
+  }
+  for (const e of kept) {
+    if (e.extinf) out.push(e.extinf);
+    out.push("/tvnow-seg?u=" + encodeURIComponent(e.url) + "&ch=" + encodeURIComponent(channel));
   }
   return out.join("\n") + "\n";
 }
