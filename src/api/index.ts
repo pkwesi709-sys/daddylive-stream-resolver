@@ -163,7 +163,7 @@ createServer(async (req, res) => {
       return;
     }
     if (url.pathname === "/tvnow-seg") {
-      await handleTvnowSegment(res, url.searchParams.get("u"));
+      await handleTvnowSegment(res, url.searchParams.get("u"), url.searchParams.get("ch"));
       return;
     }
     // cdnlivetv live channels, keyed by channel NAME (mirror entries have

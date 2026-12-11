@@ -22,6 +22,12 @@
  *   (cached ~30s per channel), never baked into a file.
  * - Segment URLs MUST end in .ts (players whitelist segment extensions),
  *   so the playlist rewrites each segment to /tvnow-seg?u=<full seg url>.
+ * - Tokens expire in under 4 minutes, so a player holding segment URLs
+ *   from a manifest fetched minutes ago gets 503s mid-stream. The
+ *   playlist therefore carries the channel id (&ch=<id>) in every
+ *   segment URL; when a segment fetch fails, the handler re-resolves
+ *   the channel fresh and fetches the same segment (matched by its
+ *   stable upstream `u` URL) under the new token instead of giving up.
  */
 import type { ServerResponse } from "node:http";
 
@@ -56,10 +62,10 @@ async function fetchBuf(url: string, referer: string | undefined, timeoutMs = 30
 // --- manifest cache ---
 const manifestCache = new Map<string, { at: number; text: string }>();
 
-async function getManifest(channel: string): Promise<string> {
+async function getManifest(channel: string, force = false): Promise<string> {
   const now = Date.now() / 1000;
   const ent = manifestCache.get(channel);
-  if (ent && now - ent.at < MANIFEST_TTL) return ent.text;
+  if (!force && ent && now - ent.at < MANIFEST_TTL) return ent.text;
   const resolveUrl = `https://chat.cfbu247.sbs/api/resolve-dlstream/${channel}`;
   const d = JSON.parse((await fetchBuf(resolveUrl, undefined)).toString("utf-8")) as {
     channelId?: number;
@@ -75,7 +81,7 @@ async function getManifest(channel: string): Promise<string> {
   return text;
 }
 
-function rewriteManifest(text: string): string {
+function rewriteManifest(text: string, channel: string): string {
   const out: string[] = [];
   for (const raw of text.split("\n")) {
     const line = raw.trim();
@@ -83,7 +89,7 @@ function rewriteManifest(text: string): string {
     if (line.startsWith("#")) {
       out.push(line);
     } else {
-      out.push("/tvnow-seg?u=" + encodeURIComponent(line));
+      out.push("/tvnow-seg?u=" + encodeURIComponent(line) + "&ch=" + encodeURIComponent(channel));
     }
   }
   return out.join("\n") + "\n";
@@ -98,23 +104,66 @@ function sendBuf(res: ServerResponse, status: number, body: Buffer, contentType:
 export async function handleTvnowLive(res: ServerResponse, channel: string): Promise<void> {
   try {
     const text = await getManifest(channel);
-    sendBuf(res, 200, Buffer.from(rewriteManifest(text)), "application/vnd.apple.mpegurl");
+    sendBuf(res, 200, Buffer.from(rewriteManifest(text, channel)), "application/vnd.apple.mpegurl");
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     sendBuf(res, 503, Buffer.from(`upstream unavailable: ${msg}\n`), "text/plain; charset=utf-8");
   }
 }
 
-/** GET /tvnow-seg?u=<full chunk segment url> — one MPEG-TS segment (follows 302 to cdn) */
-export async function handleTvnowSegment(res: ServerResponse, segUrl: string | null): Promise<void> {
+/** Stable identity of a segment URL: the upstream `u` param (same segment
+ *  under a fresh token) or, if absent, the full URL. Null if unparseable. */
+function segMatchKey(segUrl: string): string | null {
+  try {
+    const u = new URL(segUrl);
+    return u.searchParams.get("u") ?? u.href;
+  } catch {
+    return null;
+  }
+}
+
+/** GET /tvnow-seg?u=<full chunk segment url>&ch=<channelId> — one MPEG-TS segment (follows 302 to cdn).
+ *  If the tokenized URL has expired, re-resolve the channel fresh and fetch
+ *  the same segment (matched by its stable upstream `u` URL) under the new
+ *  token instead of failing. Without a channel id, or if the segment aged
+ *  out of the live window, it 503s as before. */
+export async function handleTvnowSegment(
+  res: ServerResponse,
+  segUrl: string | null,
+  channel: string | null,
+): Promise<void> {
   try {
     if (!segUrl) {
       sendBuf(res, 400, Buffer.from("missing ?u= segment url\n"), "text/plain; charset=utf-8");
       return;
     }
-    const ts = await fetchBuf(segUrl, undefined, 60000);
-    if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
-    sendBuf(res, 200, ts, "video/mp2t");
+    try {
+      const ts = await fetchBuf(segUrl, undefined, 60000);
+      if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
+      sendBuf(res, 200, ts, "video/mp2t");
+      return;
+    } catch (firstErr) {
+      // Token probably expired: re-resolve for a fresh token and retry the
+      // same segment (matched by its stable upstream `u` URL).
+      if (!channel) throw firstErr;
+      const key = segMatchKey(segUrl);
+      if (!key) throw firstErr;
+      const freshText = await getManifest(channel, true);
+      let freshUrl: string | null = null;
+      for (const raw of freshText.split("\n")) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#")) continue;
+        if (segMatchKey(line) === key) {
+          freshUrl = line;
+          break;
+        }
+      }
+      if (!freshUrl) throw firstErr;
+      const ts = await fetchBuf(freshUrl, undefined, 60000);
+      if (!ts.length || ts[0] !== 0x47) throw new Error("upstream segment is not MPEG-TS");
+      sendBuf(res, 200, ts, "video/mp2t");
+      return;
+    }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     sendBuf(res, 503, Buffer.from(`upstream unavailable: ${msg}\n`), "text/plain; charset=utf-8");
