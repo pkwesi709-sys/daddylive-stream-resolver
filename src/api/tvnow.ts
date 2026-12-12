@@ -66,9 +66,12 @@ import type { ServerResponse } from "node:http";
 const REFRESH_AFTER = 3; // seconds
 // Beyond this age a cached manifest is too stale to serve even while
 // refreshing (its segments have all aged out); wait for the refresh.
-// Kept tight (King, 2026-12-11: live, not delayed) so the player
-// never sits far behind the live edge.
-const SERVE_STALE_MAX = 12; // seconds
+// Generous on purpose: stale serving only kicks in while upstream
+// refreshes are failing/slow (6-16s under load), and the live-edge
+// trim below is what keeps the player near live. A tight cap here
+// caused provider drops in King's player (2026-12-12 stats overlay:
+// arriving 5.2Mbps vs 2.5 needed, buffer 15.6s, but 2 provider drops).
+const SERVE_STALE_MAX = 60; // seconds
 // Segments kept in the served manifest, newest only. Trimming the
 // ~27s window to the last 3 segments puts the player at the live
 // edge instead of buffering half a minute behind it.
