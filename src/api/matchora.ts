@@ -28,13 +28,26 @@
  * Slow-upstream hardening (2026-12-11, same as tvnow.ts): manifests
  * are served stale-while-revalidate with single-flight background
  * refresh, retries are fast and flat, 4xx is final.
+ *
+ * Live edge + prefetch (2026-12-12, same as tvnow.ts; King reported
+ * ALL channels struggling, not just tvnow): served manifest trimmed
+ * to the newest 3 segments so the player joins at the live edge;
+ * on each manifest refresh the newest 3 segments are prefetched
+ * through the same PNG-unwrap path into the segment cache (unwrapped
+ * TS cached), in parallel, fire-and-forget, one try.
  */
 import { inflateSync } from "node:zlib";
 import type { ServerResponse } from "node:http";
 
-const REFRESH_AFTER = 4; // seconds before a background manifest refresh
+const REFRESH_AFTER = 3; // seconds before a background manifest refresh
 const SERVE_STALE_MAX = 60; // seconds a cached manifest may still serve (token lives 60-600s)
-const SEG_CACHE_MAX = 32;
+// Segments kept in the served manifest, newest only: live edge, not
+// half a minute behind it (see tvnow.ts).
+const MANIFEST_SEGMENTS = 3;
+// Unwrapped TS buffers are full segments; 16 caps memory like tvnow.
+const SEG_CACHE_MAX = 16;
+// Newest segments prefetched (through unwrap) on each manifest refresh.
+const PREFETCH_SEGMENTS = 3;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -133,6 +146,7 @@ function refreshManifest(channel: string): Promise<string> {
       const text = (await fetchBuf(d.url, referer, 15000, 2)).toString("utf-8");
       if (!text.includes("#EXTM3U")) throw new Error("upstream manifest did not parse");
       manifestCache.set(channel, { at: Date.now() / 1000, text });
+      prefetchSegments(text);
       return text;
     })();
     manifestInflight.set(channel, p);
@@ -164,15 +178,34 @@ async function getManifest(channel: string, force = false): Promise<string> {
 }
 
 function rewriteManifest(text: string, channel: string): string {
-  const out: string[] = [];
+  const header: string[] = [];
+  const entries: { extinf: string | null; url: string }[] = [];
+  let mediaSeq: number | null = null;
+  let pendingExtinf: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
-    if (line.startsWith("#")) {
-      out.push(line);
+    if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+      mediaSeq = parseInt(line.slice("#EXT-X-MEDIA-SEQUENCE:".length), 10);
+    } else if (line.startsWith("#EXTINF")) {
+      pendingExtinf = line;
+    } else if (line.startsWith("#")) {
+      header.push(line);
     } else {
-      out.push("/seg.ts?u=" + encodeURIComponent(line) + "&ch=" + encodeURIComponent(channel));
+      entries.push({ extinf: pendingExtinf, url: line });
+      pendingExtinf = null;
     }
+  }
+  // Live edge only: serve the newest segments, not the whole window.
+  const kept = entries.slice(-MANIFEST_SEGMENTS);
+  const dropped = entries.length - kept.length;
+  const out: string[] = [...header];
+  if (mediaSeq !== null && !Number.isNaN(mediaSeq)) {
+    out.push(`#EXT-X-MEDIA-SEQUENCE:${mediaSeq + dropped}`);
+  }
+  for (const e of kept) {
+    if (e.extinf) out.push(e.extinf);
+    out.push("/seg.ts?u=" + encodeURIComponent(e.url) + "&ch=" + encodeURIComponent(channel));
   }
   return out.join("\n") + "\n";
 }
@@ -181,16 +214,22 @@ function rewriteManifest(text: string, channel: string): string {
 const segCache = new Map<string, Buffer>();
 const segInflight = new Map<string, Promise<Buffer>>();
 
-async function getSegment(pngUrl: string): Promise<Buffer> {
+async function getSegment(pngUrl: string, tries = 3): Promise<Buffer> {
   const hit = segCache.get(pngUrl);
   if (hit) return hit;
   let p = segInflight.get(pngUrl);
   if (!p) {
     p = (async () => {
-      const png = await fetchBuf(pngUrl, "https://matchora.pro/embed/channel/", 20000, 3);
+      const png = await fetchBuf(pngUrl, "https://matchora.pro/embed/channel/", 20000, tries);
       const ts = unwrapPng(png);
       if (!ts.length || ts[0] !== 0x47) throw new Error("unwrapped data is not MPEG-TS");
-      if (segCache.size >= SEG_CACHE_MAX) segCache.clear();
+      // Evict oldest first (Map keeps insertion order); clearing the
+      // whole cache would throw away just-prefetched segments.
+      while (segCache.size >= SEG_CACHE_MAX) {
+        const oldest = segCache.keys().next().value;
+        if (oldest === undefined) break;
+        segCache.delete(oldest);
+      }
       segCache.set(pngUrl, ts);
       return ts;
     })();
@@ -201,6 +240,24 @@ async function getSegment(pngUrl: string): Promise<Buffer> {
     );
   }
   return p;
+}
+
+/** Fire-and-forget prefetch of the newest segments in a fresh raw
+ *  manifest, through the same PNG-unwrap path the segment handler
+ *  uses (unwrapped TS is what gets cached), in parallel.
+ *  Already-cached or in-flight segments are skipped by getSegment's
+ *  single-flight cache, so a refresh that only adds one new segment
+ *  starts one new download/unwrap. One try only: if a prefetch
+ *  fails, the player's own request still fetches (and recovers). */
+function prefetchSegments(manifestText: string): void {
+  const segs: string[] = [];
+  for (const raw of manifestText.split("\n")) {
+    const line = raw.trim();
+    if (line && !line.startsWith("#")) segs.push(line);
+  }
+  for (const pngUrl of segs.slice(-PREFETCH_SEGMENTS)) {
+    getSegment(pngUrl, 1).catch(() => {});
+  }
 }
 
 function sendBuf(res: ServerResponse, status: number, body: Buffer, contentType: string): void {
