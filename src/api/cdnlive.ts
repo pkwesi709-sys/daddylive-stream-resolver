@@ -53,7 +53,7 @@ import { extractCdnLiveTvM3u8 } from "../decrypt/extractors/cdnlivetv.js";
 // Serve the cached manifest instantly; start a background refresh once
 // it is this old. The player polls every few seconds, so the cache
 // stays near-live without ever blocking on the upstream.
-const REFRESH_AFTER = 3; // seconds
+const REFRESH_AFTER = 4; // seconds
 // Beyond this age a cached manifest is too stale to serve even while
 // refreshing; wait for the refresh. Generous on purpose: stale
 // serving only kicks in while upstream refreshes are failing/slow,
@@ -63,10 +63,10 @@ const SERVE_STALE_MAX = 60; // seconds
 // Segments kept in the served manifest, newest only. Trimming the
 // window to the last 3 segments puts the player at the live edge
 // instead of buffering half a minute behind it.
-const MANIFEST_SEGMENTS = 3;
+const MANIFEST_SEGMENTS = 5;
 const SEG_CACHE_MAX = 16;
 // Newest segments prefetched into the cache on each manifest refresh.
-const PREFETCH_SEGMENTS = 3;
+const PREFETCH_SEGMENTS = 2;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +

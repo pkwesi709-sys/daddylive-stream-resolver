@@ -39,15 +39,15 @@
 import { inflateSync } from "node:zlib";
 import type { ServerResponse } from "node:http";
 
-const REFRESH_AFTER = 3; // seconds before a background manifest refresh
+const REFRESH_AFTER = 4; // seconds before a background manifest refresh
 const SERVE_STALE_MAX = 60; // seconds a cached manifest may still serve (token lives 60-600s)
 // Segments kept in the served manifest, newest only: live edge, not
 // half a minute behind it (see tvnow.ts).
-const MANIFEST_SEGMENTS = 3;
+const MANIFEST_SEGMENTS = 5;
 // Unwrapped TS buffers are full segments; 16 caps memory like tvnow.
 const SEG_CACHE_MAX = 16;
 // Newest segments prefetched (through unwrap) on each manifest refresh.
-const PREFETCH_SEGMENTS = 3;
+const PREFETCH_SEGMENTS = 2;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
